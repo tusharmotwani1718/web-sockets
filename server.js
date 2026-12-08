@@ -1,13 +1,15 @@
 import http from "node:http";
 import fs from 'node:fs';
 import path from 'path';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, WebSocket } from 'ws';
 
 
 const PORT = process.env.PORT;
 // How often the server pings every client. A dead client is detected
 // within 1–2 intervals (30–60s here). Override with env to experiment.
 const HEARTBEAT_INTERVAL = Number(process.env.HEARTBEAT_INTERVAL ?? 30_000);
+
+const CHANNEL = "chat"; // only one channel right now
 
 
 // http-server:
@@ -20,6 +22,29 @@ const httpServer = http.createServer(async (req, res) => {
 
     return res.end(htmlFile);
 });
+
+// Subscribe to broker:
+// each socket server is now a client for the broker:
+const broker = new WebSocket(process.env.BROKER_URL);
+
+broker.on("open", () => {
+    console.log(`connected to broker at ${BROKER_URL}`);
+    broker.send(JSON.stringify({ type: "subscribe", channel: CHANNEL }));
+});
+
+// Everything the broker sends us goes to OUR local browser clients.
+broker.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.type !== "message") return;
+
+    const out = JSON.stringify(msg.data);
+    wsServer.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) client.send(out);
+    });
+});
+
+broker.on("error", (err) => console.log(`broker error: ${err.message}`));
+broker.on("close", () => console.log("lost connection to broker"));
 
 
 // use the http server for web socket
@@ -47,13 +72,25 @@ wsServer.on('connection', (webSocket) => {
             return;
         }
 
-        if (message.type === "chat") {
-            console.log(`received message from ${who}: ${message.text}`);
-            const out = JSON.stringify({ type: "chat", text: message.text });
-            wsServer.clients.forEach((client) => {
-                // `clients` can include sockets that are mid-close; skip those.
-                if (client.readyState === WebSocket.OPEN) client.send(out);
-            });
+        if (msg.type === "chat") {
+            console.log(`received message from ${who}: ${msg.text}`);
+
+            // ── CHANGED: publish to the broker instead of broadcasting locally ──
+            // We do NOT send to our own clients here. The broker sends the
+            // message back to us too (we're a subscriber), and the
+            // broker.on("message") handler above delivers it locally.
+            // One delivery path for everyone = no duplicates, same order everywhere.
+            if (broker.readyState !== WebSocket.OPEN) {
+                webSocket.send(JSON.stringify({ type: "error", text: "broker unavailable" }));
+                return;
+            }
+            broker.send(
+                JSON.stringify({
+                    type: "publish",
+                    channel: CHANNEL,
+                    data: { type: "chat", text: msg.text, via: PORT },
+                })
+            );
         }
     })
 
